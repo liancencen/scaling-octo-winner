@@ -1,0 +1,26 @@
+# Windows .NET WPF build outputs & personal portfolio
+bin/
+obj/
+portfolio.json
+.dotnet_home/
+
+# Apple signing secrets (NEVER commit!)
+*.p12
+*.p8
+*.cer
+*.certSigningRequest
+*.mobileprovision
+*.ipa
+*.xcarchive
+*.key
+*.pem
+
+# Xcode generated files
+ios-app/*.xcodeproj/
+ios-app/build/
+
+# Node / Cloudflare Worker
+push-worker/node_modules/
+push-worker/.wrangler/
+push-worker/.dev.vars
+.DS_Store

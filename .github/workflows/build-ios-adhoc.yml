@@ -1,0 +1,319 @@
+name: Build iOS Ad-Hoc & Deploy OTA Page (需付費開發者帳號)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "ios-adhoc-pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-package:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify required signing secrets
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_BUNDLE_ID: ${{ secrets.APP_BUNDLE_ID }}
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APP_PROVISIONING_PROFILE_BASE64: ${{ secrets.APP_PROVISIONING_PROFILE_BASE64 }}
+          WIDGET_PROVISIONING_PROFILE_BASE64: ${{ secrets.WIDGET_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          missing=0
+          for var in APPLE_TEAM_ID APP_BUNDLE_ID APPLE_CERT_P12_BASE64 APPLE_CERT_PASSWORD APP_PROVISIONING_PROFILE_BASE64 WIDGET_PROVISIONING_PROFILE_BASE64; do
+            if [ -z "${!var}" ]; then
+              echo "::error::缺少必要 GitHub Secret: $var（請參考 IOS_SETUP_GUIDE.md）"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Import Apple Distribution Certificate & Provisioning Profiles
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APP_PROVISIONING_PROFILE_BASE64: ${{ secrets.APP_PROVISIONING_PROFILE_BASE64 }}
+          WIDGET_PROVISIONING_PROFILE_BASE64: ${{ secrets.WIDGET_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          echo "$APPLE_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          PROFILES_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILES_DIR"
+
+          echo "$APP_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/app.mobileprovision"
+          echo "$WIDGET_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/widget.mobileprovision"
+
+          security cms -D -i "$RUNNER_TEMP/app.mobileprovision" > "$RUNNER_TEMP/app.plist"
+          security cms -D -i "$RUNNER_TEMP/widget.mobileprovision" > "$RUNNER_TEMP/widget.plist"
+
+          APP_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/app.plist")
+          APP_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/app.plist")
+          WIDGET_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/widget.plist")
+          WIDGET_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/widget.plist")
+
+          cp "$RUNNER_TEMP/app.mobileprovision" "$PROFILES_DIR/$APP_UUID.mobileprovision"
+          cp "$RUNNER_TEMP/widget.mobileprovision" "$PROFILES_DIR/$WIDGET_UUID.mobileprovision"
+
+          echo "APP_PROVISIONING_PROFILE_NAME=$APP_NAME" >> "$GITHUB_ENV"
+          echo "APP_PROVISIONING_PROFILE_UUID=$APP_UUID" >> "$GITHUB_ENV"
+          echo "WIDGET_PROVISIONING_PROFILE_NAME=$WIDGET_NAME" >> "$GITHUB_ENV"
+          echo "WIDGET_PROVISIONING_PROFILE_UUID=$WIDGET_UUID" >> "$GITHUB_ENV"
+
+          echo "Installed App Profile: $APP_NAME ($APP_UUID)"
+          echo "Installed Widget Profile: $WIDGET_NAME ($WIDGET_UUID)"
+
+      - name: Generate Xcode Project with XcodeGen
+        working-directory: ios-app
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_BUNDLE_ID: ${{ secrets.APP_BUNDLE_ID }}
+        run: |
+          xcodegen generate --spec project.yml
+
+      - name: Archive & Export Ad-Hoc IPA
+        working-directory: ios-app
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_BUNDLE_ID: ${{ secrets.APP_BUNDLE_ID }}
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project MyStockApp.xcodeproj \
+            -scheme MyStockApp \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/MyStockApp.xcarchive" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution"
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>ad-hoc</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>compileBitcode</key>
+            <false/>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${APP_BUNDLE_ID}</key>
+              <string>${APP_PROVISIONING_PROFILE_NAME}</string>
+              <key>${APP_BUNDLE_ID}.widget</key>
+              <string>${WIDGET_PROVISIONING_PROFILE_NAME}</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/MyStockApp.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export"
+
+          ls -lh "$RUNNER_TEMP/export"
+
+      - name: Build OTA One-Tap Install Website
+        env:
+          APP_BUNDLE_ID: ${{ secrets.APP_BUNDLE_ID }}
+        run: |
+          set -euo pipefail
+          OWNER="${GITHUB_REPOSITORY_OWNER}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          BASE_URL="https://${OWNER}.github.io/${REPO_NAME}"
+          BUILD_TIME=$(TZ="Asia/Taipei" date "+%Y-%m-%d %H:%M:%S")
+
+          mkdir -p "$RUNNER_TEMP/ota-site"
+          cp "$RUNNER_TEMP/export/MyStockApp.ipa" "$RUNNER_TEMP/ota-site/MyStockApp.ipa"
+          cp "ios-app/ota-assets/icon-512.png" "$RUNNER_TEMP/ota-site/icon-512.png"
+
+          cat > "$RUNNER_TEMP/ota-site/manifest.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>items</key>
+            <array>
+              <dict>
+                <key>assets</key>
+                <array>
+                  <dict>
+                    <key>kind</key>
+                    <string>software-package</string>
+                    <key>url</key>
+                    <string>${BASE_URL}/MyStockApp.ipa</string>
+                  </dict>
+                  <dict>
+                    <key>kind</key>
+                    <string>display-image</string>
+                    <key>url</key>
+                    <string>${BASE_URL}/icon-512.png</string>
+                  </dict>
+                  <dict>
+                    <key>kind</key>
+                    <string>full-size-image</string>
+                    <key>url</key>
+                    <string>${BASE_URL}/icon-512.png</string>
+                  </dict>
+                </array>
+                <key>metadata</key>
+                <dict>
+                  <key>bundle-identifier</key>
+                  <string>${APP_BUNDLE_ID}</string>
+                  <key>bundle-version</key>
+                  <string>1.0.${{ github.run_number }}</string>
+                  <key>kind</key>
+                  <string>software</string>
+                  <key>title</key>
+                  <string>台股即時損益</string>
+                </dict>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          cat > "$RUNNER_TEMP/ota-site/index.html" <<EOF
+          <!DOCTYPE html>
+          <html lang="zh-Hant">
+          <head>
+            <meta charset="UTF-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>台股即時損益 · iPhone 安裝頁</title>
+            <style>
+              * { box-sizing: border-box; }
+              body {
+                margin: 0;
+                min-height: 100vh;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                background: linear-gradient(160deg, #0d1322 0%, #16213a 100%);
+                color: #f8fafc;
+                font-family: -apple-system, BlinkMacSystemFont, "SF Pro TC", "PingFang TC", sans-serif;
+                padding: 24px;
+              }
+              .card {
+                width: 100%;
+                max-width: 400px;
+                background: rgba(255, 255, 255, 0.06);
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 28px;
+                padding: 32px 24px;
+                text-align: center;
+                backdrop-filter: blur(18px);
+              }
+              .icon {
+                width: 96px;
+                height: 96px;
+                border-radius: 22px;
+                box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+                margin-bottom: 18px;
+              }
+              h1 { margin: 0 0 8px; font-size: 24px; }
+              .meta { color: #94a3b8; font-size: 13px; margin-bottom: 24px; line-height: 1.6; }
+              .btn {
+                display: block;
+                width: 100%;
+                padding: 15px 20px;
+                border-radius: 16px;
+                background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%);
+                color: #ffffff;
+                font-size: 17px;
+                font-weight: 700;
+                text-decoration: none;
+                box-shadow: 0 8px 24px rgba(14, 165, 233, 0.35);
+              }
+              .tips {
+                margin-top: 22px;
+                text-align: left;
+                font-size: 13px;
+                color: #cbd5e1;
+                line-height: 1.7;
+                background: rgba(0, 0, 0, 0.22);
+                border-radius: 14px;
+                padding: 14px 16px;
+              }
+              .tips b { color: #38bdf8; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <img class="icon" src="./icon-512.png" alt="App Icon" />
+              <h1>台股即時損益</h1>
+              <div class="meta">
+                版本 1.0.${{ github.run_number }}（Ad-Hoc 專屬安裝版）<br />
+                建置時間：${BUILD_TIME} (台北)
+              </div>
+              <a class="btn" href="itms-services://?action=download-manifest&url=${BASE_URL}/manifest.plist">
+                一鍵安裝到 iPhone
+              </a>
+              <div class="tips">
+                <b>安裝說明：</b><br />
+                1. 請務必使用 iPhone 內建 <b>Safari</b> 開啟本頁。<br />
+                2. 點擊上方按鈕後選擇「安裝」，回到主畫面即可看到下載進度。<br />
+                3. 僅限已登記 UDID 的裝置安裝。
+              </div>
+            </div>
+          </body>
+          </html>
+          EOF
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyStockApp-AdHoc-IPA
+          path: ${{ runner.temp }}/export/MyStockApp.ipa
+          retention-days: 14
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload OTA Site to GitHub Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/ota-site
+
+  deploy-ota-page:
+    needs: build-and-package
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

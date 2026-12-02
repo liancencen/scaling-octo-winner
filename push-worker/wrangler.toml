@@ -1,0 +1,18 @@
+name = "mystock-push-worker"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+# 設為 "true" 時每分鐘推播 2 次（約每 30 秒更新一次動態島）；設為 "false" 則每 60 秒推播 1 次
+PUSH_TWICE_PER_MINUTE = "true"
+# APNs 環境："production"（Ad-Hoc / TestFlight / App Store 一律使用 production）
+APNS_ENV = "production"
+
+# 台灣時間 (UTC+8) 週一至週五 09:00 ~ 13:59 = UTC 01:00 ~ 05:59
+[triggers]
+crons = ["* 1-5 * * 1-5"]
+
+# 請先執行 `npx wrangler kv namespace create STOCK_SESSIONS` 並將 id 填到下方
+[[kv_namespaces]]
+binding = "STOCK_SESSIONS"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"

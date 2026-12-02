@@ -1,0 +1,76 @@
+name: Build iOS Unsigned IPA (免費免開發者帳號)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Prepare Free Sideload Config (No Push Entitlement)
+        working-directory: ios-app
+        run: |
+          set -euo pipefail
+          # 免費 Apple ID 不支援 aps-environment，打包前先清空 entitlements 避免側載簽名報錯
+          cat > MyStockApp/MyStockApp.entitlements <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict/>
+          </plist>
+          EOF
+
+      - name: Generate Xcode Project with XcodeGen
+        working-directory: ios-app
+        env:
+          APPLE_TEAM_ID: ""
+          APP_BUNDLE_ID: "com.mystock.free"
+          APP_PROVISIONING_PROFILE_NAME: ""
+          WIDGET_PROVISIONING_PROFILE_NAME: ""
+        run: |
+          xcodegen generate --spec project.yml
+
+      - name: Build Unsigned Release App & Package IPA
+        working-directory: ios-app
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project MyStockApp.xcodeproj \
+            -scheme MyStockApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER=""
+
+          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/MyStockApp.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::找不到建置產物 $APP_PATH"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/ipa-stage/Payload"
+          cp -R "$APP_PATH" "$RUNNER_TEMP/ipa-stage/Payload/"
+          cd "$RUNNER_TEMP/ipa-stage"
+          zip -qry "$RUNNER_TEMP/MyStockApp-Free-Unsigned.ipa" Payload
+          ls -lh "$RUNNER_TEMP/MyStockApp-Free-Unsigned.ipa"
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyStockApp-Free-Unsigned-IPA
+          path: ${{ runner.temp }}/MyStockApp-Free-Unsigned.ipa
+          retention-days: 30
